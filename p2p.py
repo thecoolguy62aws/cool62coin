@@ -300,6 +300,11 @@ class PeerNetwork:
         if pool and isinstance(pool.get("transactions"), list):
             transactions = pool["transactions"]
 
+        logger.debug(
+            "sync: probe %s height=%s tip=%s txpool=%d",
+            onion[:12], info.get("height"),
+            str(info.get("tip") or "")[:12], len(transactions))
+
         return {
             "onion": onion,
             "height": info.get("height"),
@@ -318,6 +323,7 @@ class PeerNetwork:
             return None
 
     def _ingest_txpool(self, transactions):
+        accepted = 0
         for tx in transactions:
             try:
                 txid = self.blockchain.tx_id(tx)
@@ -336,7 +342,9 @@ class PeerNetwork:
             )
             if ok:
                 self.seen_txs.add(txid)
+                accepted += 1
                 self.broadcast_tx(tx)
+        return accepted
 
     def _candidate_rank(self, candidate):
         """Lower ranks are better; None means the peer has nothing to adopt."""
@@ -368,28 +376,67 @@ class PeerNetwork:
         Returns the updated state on success, False when the peer served an
         invalid batch, or None when this peer cannot serve a usable suffix.
         """
+        total = end - start
         cursor = start
+        fetched = 0
         first_page = True
+        started = time.monotonic()
+        next_milestone = 10
+        logger.info("sync: streaming %d block(s) from %s (%d -> %d)",
+                    total, onion[:12], start, end)
         while cursor < end:
             limit = min(CHAIN_PAGE_LIMIT, end - cursor)
+            page_started = time.monotonic()
             page = self._chain_page(onion, cursor, limit)
             if page is None or page.get("legacy"):
+                logger.debug("sync: %s cannot serve a paged suffix at %d; "
+                             "falling back to a full chain fetch",
+                             onion[:12], cursor)
                 return None
             if page.get("from_index") != cursor:
+                logger.debug("sync: %s page started at %s, expected %d",
+                             onion[:12], page.get("from_index"), cursor)
                 return None
             page_blocks = page["blocks"]
             if not page_blocks or len(page_blocks) > limit:
+                logger.debug("sync: %s returned %d block(s) for page at %d "
+                             "(limit %d)",
+                             onion[:12], len(page_blocks), cursor, limit)
                 return None
             if first_page and anchor_hash is not None:
                 first = page_blocks[0]
                 if first.get("index") != start \
                         or first.get("previous_hash") != anchor_hash:
+                    logger.debug("sync: %s page does not anchor to local tip "
+                                 "at %d; falling back to a full chain fetch",
+                                 onion[:12], start)
                     return None
             first_page = False
 
             state = self.blockchain.sync_extend(page_blocks, state=state)
             if state is None:
+                logger.warning(
+                    "sync: %s served an invalid batch at height %d; "
+                    "keeping saved progress at height %d",
+                    onion[:12], cursor, self.blockchain.height)
                 return False
+
+            fetched += len(page_blocks)
+            pct = (fetched * 100 // total) if total else 100
+            logger.debug(
+                "sync: %s saved %d/%d block(s) at height %d (%d%%) "
+                "in %.2fs",
+                onion[:12], fetched, total, state["height"], pct,
+                time.monotonic() - page_started)
+            if pct >= next_milestone:
+                elapsed = max(time.monotonic() - started, 1e-9)
+                logger.info(
+                    "sync: saved %d/%d block(s) (%d%%) from %s; height %d, "
+                    "%.0f blocks/s",
+                    fetched, total, pct, onion[:12], state["height"],
+                    fetched / elapsed)
+                while next_milestone <= pct:
+                    next_milestone += 10
 
             nxt = page.get("next_from")
             if nxt is None or nxt <= cursor:
@@ -398,10 +445,22 @@ class PeerNetwork:
                 cursor = nxt
         return state
 
-    def _after_adopt(self, onion, previous_height, blocks):
-        logger.info("adopted chain from %s: height %d -> %d",
-                    onion[:12], previous_height, len(blocks))
-        self._note_ok(onion, max(len(blocks), self.blockchain.height))
+    def _after_adopt(self, onion, previous_height, blocks, started=None):
+        new_height = len(blocks)
+        gained = new_height - previous_height
+        if started is None:
+            detail = ""
+        else:
+            elapsed = max(time.monotonic() - started, 1e-9)
+            detail = (f" in {elapsed:.1f}s ({gained / elapsed:.0f} blocks/s)")
+        if gained > 0:
+            logger.info("sync: complete via %s: height %d -> %d (+%d)%s",
+                        onion[:12], previous_height, new_height, gained,
+                        detail)
+        else:
+            logger.info("sync: complete via %s: reorg at height %d%s",
+                        onion[:12], new_height, detail)
+        self._note_ok(onion, max(new_height, self.blockchain.height))
         try:
             self.broadcast_chain(blocks)
             self.broadcast_block(blocks[-1])
@@ -409,6 +468,7 @@ class PeerNetwork:
             logger.exception("sync: failed to broadcast adopted chain")
 
     def _sync_from_peer(self, candidate):
+        started = time.monotonic()
         onion = candidate["onion"]
         chain = self.blockchain.chain
         if not chain:
@@ -439,6 +499,10 @@ class PeerNetwork:
                 self._note_fail(onion, "equal height, remote tip not smaller",
                                 backoff=False)
                 return False
+            logger.info(
+                "sync: %s is at the same height (%d) with a lower tip; "
+                "fetching its chain for the tie-break", onion[:12],
+                remote_height)
             blocks = self._fetch_range(onion, 0, remote_height)
             if blocks is None:
                 self._note_fail(onion, "incomplete chain sync")
@@ -449,7 +513,7 @@ class PeerNetwork:
                     f"chain rejected by adopt_chain "
                     f"(h {len(blocks)} vs {local_height})", backoff=False)
                 return False
-            self._after_adopt(onion, local_height, blocks)
+            self._after_adopt(onion, local_height, blocks, started)
             return True
 
         state = None
@@ -462,10 +526,14 @@ class PeerNetwork:
             return False
         if state is not None:
             blocks = [block.to_dict() for block in self.blockchain.chain]
-            self._after_adopt(onion, local_height, blocks)
+            self._after_adopt(onion, local_height, blocks, started)
             return True
 
         # The peer cannot serve a suffix anchored at our tip (reorg or legacy).
+        logger.info(
+            "sync: %s cannot extend the local chain from height %d; "
+            "fetching its full chain at height %d",
+            onion[:12], local_height, remote_height)
         blocks = self._fetch_range(onion, 0, remote_height)
         if blocks is None:
             blocks = self._fetch_whole(onion)
@@ -478,7 +546,7 @@ class PeerNetwork:
                 f"chain rejected by adopt_chain "
                 f"(h {len(blocks)} vs {local_height})", backoff=False)
             return False
-        self._after_adopt(onion, local_height, blocks)
+        self._after_adopt(onion, local_height, blocks, started)
         return True
 
     def sync_once(self):
@@ -486,11 +554,20 @@ class PeerNetwork:
         if not self._sync_lock.acquire(blocking=False):
             logger.debug("sync: previous cycle still running")
             return
+        cycle_started = time.monotonic()
         try:
+            peers = list(self.peers)
+            local_height = self.blockchain.height
+            logger.debug("sync: probing %d peer(s) at local height %d",
+                         len(peers), local_height)
             candidates = [c for c in self._map_peers(self._safe_probe_peer)
                           if c]
             for candidate in candidates:
-                self._ingest_txpool(candidate.get("transactions", []))
+                accepted = self._ingest_txpool(
+                    candidate.get("transactions", []))
+                if accepted:
+                    logger.debug("sync: accepted %d tx(s) from %s",
+                                 accepted, candidate["onion"][:12])
 
             adoptable = []
             for candidate in candidates:
@@ -499,18 +576,47 @@ class PeerNetwork:
                     adoptable.append((rank, candidate))
             adoptable.sort(key=lambda item: item[0])
 
-            for _, candidate in adoptable:
+            if not adoptable:
+                logger.debug(
+                    "sync: no peer ahead of local height %d "
+                    "(%d probed, %.1fs)",
+                    local_height, len(candidates),
+                    time.monotonic() - cycle_started)
+                return
+
+            best = adoptable[0][1]
+            logger.info(
+                "sync: %d of %d peer(s) ahead of local height %d; "
+                "best is %s at height %s",
+                len(adoptable), len(candidates), local_height,
+                best["onion"][:12], best.get("height"))
+            if len(adoptable) > 1:
+                logger.info(
+                    "sync: candidate order: %s",
+                    ", ".join(f"{c['onion'][:12]}@{c.get('height')}"
+                              for _, c in adoptable))
+
+            for index, (_, candidate) in enumerate(adoptable, start=1):
                 onion = candidate["onion"]
                 if time.time() < self._state(onion)["backoff_until"]:
+                    logger.debug("sync: skipping %s (backoff)", onion[:12])
                     continue
+                logger.info("sync: trying %s (%d/%d) at height %s",
+                            onion[:12], index, len(adoptable),
+                            candidate.get("height"))
                 try:
                     if self._sync_from_peer(candidate):
-                        break
+                        return
                 except Exception:
                     logger.exception("sync: peer %s... unexpected error",
                                      onion[:12])
                     self._note_fail(onion, "unexpected sync error")
+            logger.warning(
+                "sync: all %d candidate peer(s) failed to provide a chain",
+                len(adoptable))
         finally:
+            logger.debug("sync: cycle finished in %.1fs",
+                         time.monotonic() - cycle_started)
             self._sync_lock.release()
 
     def sync_peer(self, onion):
@@ -526,9 +632,12 @@ class PeerNetwork:
             return False
 
     def run(self):
+        logger.info(
+            "sync: background loop started (interval=%ss, %d known peer(s))",
+            self.sync_interval, len(self.peers))
         while True:
             try:
                 self.sync_once()
             except Exception:
-                pass
+                logger.exception("sync: cycle failed")
             time.sleep(self.sync_interval)

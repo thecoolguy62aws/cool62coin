@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 thecoolguy62aws
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import logging
 import shutil
 import tempfile
 from pathlib import Path
@@ -222,6 +223,49 @@ def test_incremental_rejects_bad_batch_but_keeps_prefix(tmpdir):
     assert reloaded.height == 4
 
 
+class _LogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def test_sync_logs_progress(tmpdir):
+    base = build("minerX", 5, tmpdir, "base_logs.pkl")
+    local = build("minerX", 2, tmpdir, "local_logs.pkl")
+    local.chain = list(base.chain[:2])
+    local.save()
+
+    pn = PeerNetwork(blockchain=local,
+                     peers_file=Path(tmpdir) / "peers_logs.txt",
+                     my_onion="local.onion")
+    pn.peers = {"peer.onion"}
+    pn.on_peer = make_chain_peer(base.chain)
+
+    capture = _LogCapture()
+    p2p.logger.addHandler(capture)
+    old_level = p2p.logger.level
+    p2p.logger.setLevel(logging.INFO)
+    old_limit = p2p.CHAIN_PAGE_LIMIT
+    p2p.CHAIN_PAGE_LIMIT = 2
+    try:
+        pn.sync_once()
+    finally:
+        p2p.CHAIN_PAGE_LIMIT = old_limit
+        p2p.logger.setLevel(old_level)
+        p2p.logger.removeHandler(capture)
+
+    messages = [record.getMessage() for record in capture.records]
+    assert any("ahead of local height 2" in m for m in messages), messages
+    assert any("trying peer.onion" in m for m in messages), messages
+    assert any("streaming 3 block(s)" in m for m in messages), messages
+    assert any("saved 2/3 block(s)" in m for m in messages), messages
+    assert any("complete via peer.onion" in m and "height 2 -> 5" in m
+               for m in messages), messages
+
+
 def test_chain_page(tmpdir):
     bc = build("minerA", 5, tmpdir, "page.pkl")
 
@@ -345,6 +389,7 @@ def main():
         test_sync_selects_one_peer(tmpdir)
         test_incremental_sync_keeps_progress(tmpdir)
         test_incremental_rejects_bad_batch_but_keeps_prefix(tmpdir)
+        test_sync_logs_progress(tmpdir)
         test_p2p_range_sync(tmpdir)
         test_p2p_rejects_invalid_chunk(tmpdir)
         test_p2p_legacy_fallback(tmpdir)
