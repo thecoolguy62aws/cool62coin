@@ -35,6 +35,7 @@ class PeerNetwork:
         self.peers = set()
         self.seen_txs = set()
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._local = threading.local()
         self.peer_state = {}
         self._request_errors = {}
@@ -175,10 +176,10 @@ class PeerNetwork:
     def _map_peers(self, fn):
         peers = list(self.peers)
         if not peers:
-            return
+            return []
         workers = min(len(peers), MAX_PARALLEL_PEERS)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(fn, peers))
+            return list(pool.map(fn, peers))
 
     def _chain_page(self, onion, from_index, limit):
         page = self.on_peer(
@@ -257,23 +258,15 @@ class PeerNetwork:
         self.seen_txs.add(self.blockchain.tx_id(tx))
         self.broadcast_tx(tx)
 
-    def sync_once(self):
-        self._map_peers(self._safe_sync_peer)
-
-    def _safe_sync_peer(self, onion):
-        try:
-            self.sync_peer(onion)
-        except Exception:
-            logger.exception("sync: peer %s... unexpected error", onion[:12])
-
-    def sync_peer(self, onion):
+    def _probe_peer(self, onion):
+        """Gather a peer's chain state and exchange peers/transactions."""
         if time.time() < self._state(onion)["backoff_until"]:
-            return
+            return None
         info = self.on_peer(onion, "GET", "/info")
         if not info:
             reason = self._last_request_error(onion) or "no /info response"
             self._note_fail(onion, reason)
-            return
+            return None
         self._note_ok(onion, info.get("height"))
 
         if info.get("onion"):
@@ -285,7 +278,7 @@ class PeerNetwork:
                             "incompatible network config "
                             f"(network_id {remote_id[:12]}... != "
                             f"{network_id()[:12]}...)", backoff=False)
-            return
+            return None
 
         remote_activation = info.get("bech32_activation")
         if remote_activation is not None and remote_activation != BECH32_ACTIVATION:
@@ -302,67 +295,235 @@ class PeerNetwork:
             for peer in remote_peers.get("peers", []):
                 self.add_peer(peer)
 
-        local_height = self.blockchain.height
-        local_tip = self.blockchain.last_block.hash
-        remote_height = info.get("height")
-        remote_tip = info.get("tip")
-        remote_genesis = info.get("genesis")
+        pool = self.on_peer(onion, "GET", "/txpool")
+        transactions = []
+        if pool and isinstance(pool.get("transactions"), list):
+            transactions = pool["transactions"]
 
-        adopt = False
-        reason = None
+        return {
+            "onion": onion,
+            "height": info.get("height"),
+            "tip": info.get("tip"),
+            "genesis": info.get("genesis"),
+            "transactions": transactions,
+        }
+
+    def _safe_probe_peer(self, onion):
+        try:
+            return self._probe_peer(onion)
+        except Exception:
+            logger.exception("sync: peer %s... unexpected probe error",
+                             onion[:12])
+            self._note_fail(onion, "unexpected probe error")
+            return None
+
+    def _ingest_txpool(self, transactions):
+        for tx in transactions:
+            try:
+                txid = self.blockchain.tx_id(tx)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if txid in self.seen_txs or self.blockchain.mempool_has(tx):
+                continue
+            ok = self.blockchain.add_transaction(
+                tx.get("sender"),
+                tx.get("receiver"),
+                tx.get("amount"),
+                tx.get("signature"),
+                tx.get("nonce", 0),
+                tx.get("memo"),
+                version=tx.get("version"),
+            )
+            if ok:
+                self.seen_txs.add(txid)
+                self.broadcast_tx(tx)
+
+    def _candidate_rank(self, candidate):
+        """Lower ranks are better; None means the peer has nothing to adopt."""
+        chain = self.blockchain.chain
+        if not chain:
+            return None
+        local_height = len(chain)
+        local_tip = chain[-1].hash
+        local_genesis = chain[0].hash
+        remote_height = candidate.get("height")
+        remote_tip = candidate.get("tip")
+        remote_genesis = candidate.get("genesis")
+        if isinstance(remote_height, bool) or not isinstance(remote_height, int):
+            return None
+        if remote_tip is not None and not isinstance(remote_tip, str):
+            return None
+        if remote_genesis and remote_genesis != local_genesis:
+            return None
+        if remote_height > local_height:
+            return (0, -remote_height, remote_tip or "")
+        if remote_height == local_height and remote_height > 1 and remote_tip \
+                and remote_tip < local_tip:
+            return (1, 0, remote_tip)
+        return None
+
+    def _sync_suffix(self, onion, start, end, anchor_hash, state=None):
+        """Stream blocks [start, end) and append each page to the chain.
+
+        Returns the updated state on success, False when the peer served an
+        invalid batch, or None when this peer cannot serve a usable suffix.
+        """
+        cursor = start
+        first_page = True
+        while cursor < end:
+            limit = min(CHAIN_PAGE_LIMIT, end - cursor)
+            page = self._chain_page(onion, cursor, limit)
+            if page is None or page.get("legacy"):
+                return None
+            if page.get("from_index") != cursor:
+                return None
+            page_blocks = page["blocks"]
+            if not page_blocks or len(page_blocks) > limit:
+                return None
+            if first_page and anchor_hash is not None:
+                first = page_blocks[0]
+                if first.get("index") != start \
+                        or first.get("previous_hash") != anchor_hash:
+                    return None
+            first_page = False
+
+            state = self.blockchain.sync_extend(page_blocks, state=state)
+            if state is None:
+                return False
+
+            nxt = page.get("next_from")
+            if nxt is None or nxt <= cursor:
+                cursor += len(page_blocks)
+            else:
+                cursor = nxt
+        return state
+
+    def _after_adopt(self, onion, previous_height, blocks):
+        logger.info("adopted chain from %s: height %d -> %d",
+                    onion[:12], previous_height, len(blocks))
+        self._note_ok(onion, max(len(blocks), self.blockchain.height))
+        try:
+            self.broadcast_chain(blocks)
+            self.broadcast_block(blocks[-1])
+        except Exception:
+            logger.exception("sync: failed to broadcast adopted chain")
+
+    def _sync_from_peer(self, candidate):
+        onion = candidate["onion"]
+        chain = self.blockchain.chain
+        if not chain:
+            return False
+        local_height = len(chain)
+        local_genesis = chain[0].hash
+        local_tip = chain[-1].hash
+        remote_height = candidate.get("height")
+        remote_tip = candidate.get("tip")
+        remote_genesis = candidate.get("genesis")
+
         if remote_height is None:
-            reason = "no height in /info"
-        elif remote_height > local_height:
-            adopt = True
-        elif remote_height == local_height:
-            if remote_height > 1 and remote_tip and remote_tip != local_tip \
-                    and remote_tip < local_tip:
-                adopt = True
-            elif remote_height > 1:
-                reason = "equal height, remote tip not smaller"
-        else:
-            reason = f"remote {remote_height} not taller than local " \
-                     f"{local_height}"
+            self._note_fail(onion, "no height in /info", backoff=False)
+            return False
+        if remote_genesis and remote_genesis != local_genesis:
+            self._note_fail(onion, "genesis mismatch", backoff=False)
+            return False
+        if remote_height < local_height:
+            self._note_fail(
+                onion,
+                f"remote {remote_height} not taller than local {local_height}",
+                backoff=False)
+            return False
 
-        if adopt:
-            blocks = self._fetch_candidate(onion, remote_height, remote_genesis)
+        if remote_height == local_height:
+            if not (remote_height > 1 and remote_tip and local_tip
+                    and remote_tip < local_tip):
+                self._note_fail(onion, "equal height, remote tip not smaller",
+                                backoff=False)
+                return False
+            blocks = self._fetch_range(onion, 0, remote_height)
             if blocks is None:
                 self._note_fail(onion, "incomplete chain sync")
-            elif self.blockchain.adopt_chain(blocks):
-                logger.info("adopted chain from %s: height %d -> %d",
-                            onion[:12], local_height, len(blocks))
-                self._note_ok(onion, max(remote_height, len(blocks)))
-                self.broadcast_chain(blocks)
-                self.broadcast_block(blocks[-1])
-            else:
+                return False
+            if not self.blockchain.adopt_chain(blocks):
                 self._note_fail(
                     onion,
                     f"chain rejected by adopt_chain "
                     f"(h {len(blocks)} vs {local_height})", backoff=False)
-        elif reason:
-            self._note_fail(onion, reason, backoff=False)
+                return False
+            self._after_adopt(onion, local_height, blocks)
+            return True
 
-        pool = self.on_peer(onion, "GET", "/txpool")
-        if pool:
-            for tx in pool.get("transactions", []):
+        state = None
+        if remote_genesis and remote_genesis == local_genesis:
+            state = self._sync_suffix(
+                onion, local_height, remote_height, local_tip)
+        if state is False:
+            self._note_fail(onion, "chain rejected during incremental sync",
+                            backoff=False)
+            return False
+        if state is not None:
+            blocks = [block.to_dict() for block in self.blockchain.chain]
+            self._after_adopt(onion, local_height, blocks)
+            return True
+
+        # The peer cannot serve a suffix anchored at our tip (reorg or legacy).
+        blocks = self._fetch_range(onion, 0, remote_height)
+        if blocks is None:
+            blocks = self._fetch_whole(onion)
+        if blocks is None:
+            self._note_fail(onion, "incomplete chain sync")
+            return False
+        if not self.blockchain.adopt_chain(blocks):
+            self._note_fail(
+                onion,
+                f"chain rejected by adopt_chain "
+                f"(h {len(blocks)} vs {local_height})", backoff=False)
+            return False
+        self._after_adopt(onion, local_height, blocks)
+        return True
+
+    def sync_once(self):
+        """Probe all peers, then download a chain from one winner at a time."""
+        if not self._sync_lock.acquire(blocking=False):
+            logger.debug("sync: previous cycle still running")
+            return
+        try:
+            candidates = [c for c in self._map_peers(self._safe_probe_peer)
+                          if c]
+            for candidate in candidates:
+                self._ingest_txpool(candidate.get("transactions", []))
+
+            adoptable = []
+            for candidate in candidates:
+                rank = self._candidate_rank(candidate)
+                if rank is not None:
+                    adoptable.append((rank, candidate))
+            adoptable.sort(key=lambda item: item[0])
+
+            for _, candidate in adoptable:
+                onion = candidate["onion"]
+                if time.time() < self._state(onion)["backoff_until"]:
+                    continue
                 try:
-                    txid = self.blockchain.tx_id(tx)
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if txid in self.seen_txs or self.blockchain.mempool_has(tx):
-                    continue
-                ok = self.blockchain.add_transaction(
-                    tx.get("sender"),
-                    tx.get("receiver"),
-                    tx.get("amount"),
-                    tx.get("signature"),
-                    tx.get("nonce", 0),
-                    tx.get("memo"),
-                    version=tx.get("version"),
-                )
-                if ok:
-                    self.seen_txs.add(txid)
-                    self.broadcast_tx(tx)
+                    if self._sync_from_peer(candidate):
+                        break
+                except Exception:
+                    logger.exception("sync: peer %s... unexpected error",
+                                     onion[:12])
+                    self._note_fail(onion, "unexpected sync error")
+        finally:
+            self._sync_lock.release()
+
+    def sync_peer(self, onion):
+        candidate = self._safe_probe_peer(onion)
+        if not candidate:
+            return False
+        self._ingest_txpool(candidate.get("transactions", []))
+        try:
+            return self._sync_from_peer(candidate)
+        except Exception:
+            logger.exception("sync: peer %s... unexpected error", onion[:12])
+            self._note_fail(onion, "unexpected sync error")
+            return False
 
     def run(self):
         while True:

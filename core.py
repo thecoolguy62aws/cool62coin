@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import math
+import os
 import pickle
+import tempfile
 import threading
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -593,6 +595,7 @@ class Blockchain:
         self.miner_address = miner_address or load_key_address()
         self.chain_file = Path(chain_file)
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._deterministic = bool(
             miner_address is None and difficulty == config.DIFFICULTY)
         self.create_genesis_block()
@@ -624,12 +627,31 @@ class Blockchain:
         self.miner_address = state.get("miner_address") or load_key_address()
         self.chain_file = CHAIN_FILE
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._prune_invalid_mempool()
 
     def save(self, path=None):
         chain_file = Path(path) if path else self.chain_file
-        with open(chain_file, "wb") as f:
-            pickle.dump(self, f)
+        chain_file.parent.mkdir(parents=True, exist_ok=True)
+        save_lock = getattr(self, "_save_lock", None)
+        if save_lock is None:
+            save_lock = self._save_lock = threading.Lock()
+        with save_lock:
+            fd, temp_name = tempfile.mkstemp(
+                prefix=chain_file.name + ".", suffix=".tmp",
+                dir=str(chain_file.parent))
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    pickle.dump(self, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_name, chain_file)
+            except BaseException:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+                raise
 
     @classmethod
     def load(cls, path=None):
@@ -1039,6 +1061,168 @@ class Blockchain:
             self.save()
         return True
 
+    def _sync_state(self):
+        """Snapshot what is needed to validate blocks beyond the current tip."""
+        balances = self.rebuild_balances(self.chain)
+        if balances is None or not self.chain:
+            return None
+        seen = set()
+        for block in self.chain:
+            for tx in block.transactions:
+                try:
+                    seen.add(self.tx_id(tx))
+                except ValueError:
+                    return None
+        return {
+            "height": len(self.chain),
+            "tip": self.last_block.hash,
+            "balances": balances,
+            "seen_txids": seen,
+        }
+
+    def _block_extends_header(self, block, index, previous_hash, prefix):
+        """Validate a single block header against the preceding chain."""
+        if not isinstance(block, Block):
+            return False
+        if block.index != index:
+            return False
+        if not isinstance(block.miner, str) or not block.miner:
+            return False
+        if not isinstance(block.transactions, list) \
+                or len(block.transactions) > MAX_BLOCK_TRANSACTIONS:
+            return False
+        if not isinstance(block.timestamp, int) or block.timestamp < 0 \
+                or block.timestamp > MAX_BLOCK_TIMESTAMP:
+            return False
+        if isinstance(block.nonce, bool) or not isinstance(block.nonce, int) \
+                or block.nonce < 0 or block.nonce > MAX_BLOCK_NONCE:
+            return False
+        if isinstance(block.difficulty, bool) \
+                or not isinstance(block.difficulty, int) \
+                or block.difficulty <= 0 \
+                or block.difficulty > MAX_BLOCK_DIFFICULTY:
+            return False
+        if block.hash != block.calculate_hash():
+            return False
+        if not block.is_mined():
+            return False
+        if previous_hash is not None:
+            if block.previous_hash != previous_hash:
+                return False
+            if block.difficulty != self.difficulty_at_next(prefix):
+                return False
+        if index >= ATOMIC_ACTIVATION:
+            if block.timestamp > int(time.time()) + MAX_FUTURE_DRIFT:
+                return False
+            prior = prefix[-MTP_WINDOW:]
+            if prior:
+                median = sorted(b.timestamp for b in prior)[len(prior) // 2]
+                if block.timestamp <= median:
+                    return False
+        return True
+
+    def _validate_extension(self, blocks, state):
+        """Validate a contiguous batch extending the chain without mutating it."""
+        balances = state["balances"]
+        seen = state["seen_txids"]
+        deltas = {}
+        new_seen = set()
+        prefix = list(self.chain)
+
+        def balance_of(address):
+            return balances.get(address, 0) + deltas.get(address, 0)
+
+        for block in blocks:
+            index = len(prefix)
+            previous_hash = prefix[-1].hash if prefix else None
+            if not self._block_extends_header(
+                    block, index, previous_hash, prefix):
+                return None
+
+            try:
+                miner_key, miner_scheme = _parse_address(block.miner)
+            except (ValueError, TypeError):
+                if index >= ATOMIC_ACTIVATION:
+                    return None
+                miner_key, miner_scheme = None, None
+            if miner_scheme == ADDRESS_SCHEME_BECH32:
+                if not _address_allowed(miner_scheme, index):
+                    return None
+                miner_address = _encode_hex_address(miner_key)
+            else:
+                miner_address = block.miner
+            deltas[miner_address] = deltas.get(miner_address, 0) + self.reward
+
+            for tx in block.transactions:
+                try:
+                    txid = self.tx_id(tx)
+                    if txid in seen or txid in new_seen:
+                        return None
+                    sender, receiver, amount_atoms = \
+                        self._validated_transaction(tx, index, True)
+                except (KeyError, TypeError, ValueError):
+                    return None
+                fee = transaction_fee_atoms(index)
+                required = amount_atoms + fee
+                if balance_of(sender) < required:
+                    return None
+                deltas[sender] = deltas.get(sender, 0) - required
+                deltas[receiver] = deltas.get(receiver, 0) + amount_atoms
+                new_seen.add(txid)
+
+            prefix.append(block)
+
+        return deltas, new_seen
+
+    def sync_extend(self, block_dicts, state=None, save=True):
+        """Append and persist a batch that extends the current tip.
+
+        ``state`` is the value returned by the previous call; reusing it avoids
+        replaying the whole chain for every batch.  Each successful batch is
+        saved immediately so an interrupted sync keeps its progress.
+        """
+        if not isinstance(block_dicts, list):
+            return None
+        try:
+            blocks = [Block.from_dict(b) for b in block_dicts]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+        with self._lock:
+            if state is None or state.get("height") != len(self.chain) \
+                    or state.get("tip") != self.last_block.hash:
+                state = self._sync_state()
+                if state is None:
+                    return None
+            if not blocks:
+                return state
+            if blocks[0].index != len(self.chain) \
+                    or blocks[0].previous_hash != self.last_block.hash:
+                return None
+
+            validated = self._validate_extension(blocks, state)
+            if validated is None:
+                return None
+            deltas, new_seen = validated
+
+            self.chain.extend(blocks)
+            balances = dict(state["balances"])
+            for address, delta in deltas.items():
+                balances[address] = balances.get(address, 0) + delta
+            seen = set(state["seen_txids"])
+            seen.update(new_seen)
+
+            self._drop_confirmed(seen)
+            self._prune_invalid_mempool(balances, seen)
+            if save:
+                self.save()
+            return {
+                "height": len(self.chain),
+                "tip": self.last_block.hash,
+                "balances": balances,
+                "seen_txids": seen,
+            }
+
     def mempool_has(self, tx):
         try:
             txid = self.tx_id(tx)
@@ -1059,14 +1243,15 @@ class Blockchain:
                 continue
         return False
 
-    def _drop_confirmed(self):
-        confirmed = set()
-        for block in self.chain:
-            for tx in block.transactions:
-                try:
-                    confirmed.add(self.tx_id(tx))
-                except ValueError:
-                    continue
+    def _drop_confirmed(self, confirmed=None):
+        if confirmed is None:
+            confirmed = set()
+            for block in self.chain:
+                for tx in block.transactions:
+                    try:
+                        confirmed.add(self.tx_id(tx))
+                    except ValueError:
+                        continue
         kept = []
         for tx in self.unconfirmed_transactions:
             try:
@@ -1076,15 +1261,27 @@ class Blockchain:
                 continue
         self.unconfirmed_transactions = kept
 
-    def _prune_invalid_mempool(self):
+    def _prune_invalid_mempool(self, balances=None, seen=None):
         next_height = len(self.chain)
         expected_version = (TX_VERSION_ATOMS if next_height >= ATOMIC_ACTIVATION
                             else TX_VERSION_LEGACY)
         fee = transaction_fee_atoms(next_height)
-        balances = dict(self.rebuild_balances(self.chain) or {})
+        if balances is None:
+            balances = dict(self.rebuild_balances(self.chain) or {})
+        else:
+            balances = dict(balances)
+        if seen is None:
+            seen = set()
+            for block in self.chain:
+                for tx in block.transactions:
+                    try:
+                        seen.add(self.tx_id(tx))
+                    except ValueError:
+                        continue
+        else:
+            seen = set(seen)
         pending = {}
         kept = []
-        seen = set()
         for tx in self.unconfirmed_transactions:
             try:
                 if tx_version(tx) != expected_version:
